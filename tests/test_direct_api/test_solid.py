@@ -59,6 +59,7 @@ from build123d.topology import (
 )
 from build123d.build_common import IN
 import build123d
+from nanocct.BRep import BRep_Tool
 from nanocct.BRepOffsetAPI import BRepOffsetAPI_DraftAngle
 from nanocct.StdFail import StdFail_NotDone
 from nanocct.TopAbs import TopAbs_Orientation, TopAbs_ShapeEnum
@@ -394,10 +395,7 @@ class TestSolid(unittest.TestCase):
                     self.assertTrue(
                         all(e.geom_type == GeomType.LINE for e in solid.edges())
                     )
-                    # Analytical frustum volume: h/3 * (A1 + A2 + sqrt(A1 * A2))
-                    # For 6x4 to 5x3 over h=1: (24 + 15 + sqrt(360)) / 3
-                    # Note: OCCT ruled/bilinear frustum volume is (a1*b1 + a2*b2 + (a1*b2 + a2*b1)/2) * h / 3
-                    # = (24 + 15 + (18 + 20)/2) / 3 = 58 / 3
+                    # Integrate (6 - z) * (4 - z) from 0 to 1.
                     expected_vol = (58.0 / 3.0) * (scale**3)
                     self.assertAlmostEqual(
                         solid.volume, expected_vol, delta=1e-5 * expected_vol
@@ -462,6 +460,57 @@ class TestSolid(unittest.TestCase):
         self.assertTrue(all(f.geom_type == GeomType.PLANE for f in shell_open.faces()))
         self.assertTrue(all(e.geom_type == GeomType.LINE for e in shell_open.edges()))
 
+    def test_loft_twisted_sides_are_not_planes(self) -> None:
+        # IsPlane can succeed even when a corner is outside the fit tolerance.
+        for ruled in (True, False):
+            for scale, angle in (
+                (1, 0.0001),
+                (1, 0.000045),
+                (1, 0.00002),
+                (1, 0.000001),
+                (1000, 0.0001),
+            ):
+                with self.subTest(ruled=ruled, scale=scale, angle=angle):
+                    lower = Rectangle(6 * scale, 4 * scale).wire()
+                    upper = (
+                        Rot(Z=angle)
+                        * (Pos(Z=2 * scale) * Rectangle(5 * scale, 3 * scale)).wire()
+                    )
+                    solid = Solid.loft([lower, upper], ruled=ruled)
+                    self.assertTrue(solid.is_valid)
+                    self.assertEqual(len(solid.faces().filter_by(GeomType.PLANE)), 2)
+                    self.assertEqual(len(solid.faces().filter_by(GeomType.BSPLINE)), 4)
+
+    def test_loft_keeps_section_topology_unchanged(self) -> None:
+        for loft_type in (Solid, Shell):
+            for angle in (0, 0.00002, 0.0001):
+                with self.subTest(loft_type=loft_type, angle=angle):
+                    wires = [
+                        Rectangle(6, 4).wire(),
+                        Rot(Z=angle) * (Pos(Z=2) * Rectangle(5, 3)).wire(),
+                    ]
+                    parts: list[Edge | Vertex] = []
+                    for wire in wires:
+                        parts.extend(wire.edges())
+                        parts.extend(wire.vertices())
+                    before = [BRep_Tool.Tolerance_s(p.wrapped) for p in parts]
+                    result = loft_type.loft(wires, ruled=True)
+                    self.assertTrue(result.is_valid)
+                    self.assertEqual(
+                        [BRep_Tool.Tolerance_s(p.wrapped) for p in parts], before
+                    )
+                    output_parts: list[Edge | Vertex] = [
+                        *result.edges(),
+                        *result.vertices(),
+                    ]
+                    self.assertFalse(
+                        any(
+                            p.wrapped.IsSame(q.wrapped)
+                            for p in parts
+                            for q in output_parts
+                        )
+                    )
+
     def test_loft_curved_sides_preserved(self):
         # Rounded rectangle loft: flat sides become planes, curved corners stay B-spline
         rounded = Solid.loft(
@@ -487,15 +536,21 @@ class TestSolid(unittest.TestCase):
         self.assertTrue(smooth_three.is_valid)
         self.assertEqual(len(smooth_three.faces().filter_by(GeomType.PLANE)), 2)
         self.assertEqual(len(smooth_three.faces().filter_by(GeomType.BSPLINE)), 4)
+        self.assertEqual(len(smooth_three.edges().filter_by(GeomType.BSPLINE)), 12)
 
         # Rectangle-to-circle loft has curved sides
+        circle_wire = (Pos(Z=3) * Circle(2)).wire()
         rect_circle = Solid.loft(
-            [Rectangle(6, 4).wire(), (Pos(Z=3) * Circle(2)).wire()],
+            [Rectangle(6, 4).wire(), circle_wire],
             ruled=True,
         )
         self.assertTrue(rect_circle.is_valid)
         self.assertEqual(len(rect_circle.faces().filter_by(GeomType.PLANE)), 2)
         self.assertEqual(len(rect_circle.faces().filter_by(GeomType.BSPLINE)), 5)
+        history = ShapeHistory.of(rect_circle)
+        assert history is not None
+        # The circle is split by section matching, but generates every side.
+        self.assertEqual(len(history.generated(circle_wire.edges()[0].wrapped)), 5)
 
         # Two circles: conical side and seam edge remain valid
         cone_loft = Solid.loft(
@@ -535,6 +590,9 @@ class TestSolid(unittest.TestCase):
                     and abs(f.normal_at().Z) > 0.99
                 ][0]
                 offset_face = offset(inside_bottom, -0.1 * scale)
+                self.assertTrue(offset_face.is_valid)
+                self.assertEqual(len(offset_face.faces()), 1)
+                self.assertEqual(len(offset_face.edges()), 4)
                 self.assertTrue(
                     all(e.geom_type == GeomType.LINE for e in offset_face.edges())
                 )
@@ -544,32 +602,24 @@ class TestSolid(unittest.TestCase):
         lower_wire = Rectangle(6, 4).wire()
         upper_wire = (Pos(Z=1) * Rectangle(5, 3)).wire()
         solid = Solid.loft([lower_wire, upper_wire], ruled=True)
-        history = ShapeHistory.of(solid)
-        self.assertIsNotNone(history)
-        assert history is not None
-        for edge in lower_wire.edges():
-            generated = history.generated(edge.wrapped)
-            faces = [
-                Face(TopoDS.Face(s))
-                for s in generated
-                if s.ShapeType() == TopAbs_ShapeEnum.TopAbs_FACE
-            ]
-            self.assertEqual(len(faces), 1)
-            self.assertEqual(faces[0].geom_type, GeomType.PLANE)
-
-        cleaned = solid.clean()
-        cleaned_history = ShapeHistory.of(cleaned)
-        self.assertIsNotNone(cleaned_history)
-        assert cleaned_history is not None
-        for edge in lower_wire.edges():
-            generated = cleaned_history.generated(edge.wrapped)
-            faces = [
-                Face(TopoDS.Face(s))
-                for s in generated
-                if s.ShapeType() == TopAbs_ShapeEnum.TopAbs_FACE
-            ]
-            self.assertEqual(len(faces), 1)
-            self.assertEqual(faces[0].geom_type, GeomType.PLANE)
+        for clean in (False, True):
+            if clean:
+                solid = solid.clean()
+            history = ShapeHistory.of(solid)
+            self.assertIsNotNone(history)
+            assert history is not None
+            self.assertEqual(sum(history.is_new(e.wrapped) for e in solid.edges()), 4)
+            self.assertTrue(all(history.is_last(e.wrapped) for e in solid.edges()))
+            for edge in [*lower_wire.edges(), *upper_wire.edges()]:
+                faces = [
+                    Face(TopoDS.Face(s))
+                    for s in history.generated(edge.wrapped)
+                    if s.ShapeType() == TopAbs_ShapeEnum.TopAbs_FACE
+                ]
+                self.assertEqual(len(faces), 1)
+                self.assertEqual(faces[0].geom_type, GeomType.PLANE)
+                self.assertIn(faces[0], solid.faces())
+                self.assertAlmostEqual(faces[0].distance_to(edge.center()), 0)
 
     def test_extrude_until(self):
         square = Face.make_rect(1, 1)
